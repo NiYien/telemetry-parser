@@ -30,6 +30,8 @@ pub struct Sony {
 
 #[cfg(test)]
 mod bugfix_tests;
+#[cfg(test)]
+mod missing_focal_tests;
 impl Sony {
     pub fn camera_type(&self) -> String {
         "Sony".to_owned()
@@ -224,7 +226,7 @@ impl Sony {
         // Determine focal length status from first sample
         // Case 0: FocalLength > 0 → enrich missing pixel focal metadata
         // Case 1: FocalLength tag exists but = 0 → compute unit_px_fl from RTMD sensor geometry
-        // Case 2: No FocalLength tag → full JSON fallback
+        // Case 2: No FocalLength tag → native geometry with database metadata fallback
         let focal_length_status = samples.first()
             .and_then(|s| s.tag_map.as_ref())
             .and_then(|map| {
@@ -242,8 +244,14 @@ impl Sony {
                 self.process_case1_rtmd_no_focal(samples, options, video_md);
             }
             None => {
-                // Case 2: No FocalLength tag, full JSON fallback
+                let native_geometry = self.video_unit_pixel_focal_length(samples, video_md)
+                    .or_else(|| self.rtmd_unit_pixel_focal_length(samples, video_md));
+                // Keep database model/readout enrichment, but prefer the recorded geometry.
                 self.process_case2_json_fallback(samples, options, video_md);
+                if let Some(upfl) = native_geometry {
+                    self.emit_lens_geometry(samples, options, upfl, "video_geometry", video_md);
+                    self.detect_slowmo(samples, options, video_md);
+                }
             }
         }
         self.process_fx3_readout_fallback(samples, options, video_md);
@@ -316,14 +324,12 @@ impl Sony {
         );
     }
 
-    /// Case 1: RTMD exists but FocalLength = 0.
-    /// Compute unit_pixel_focal_length from RTMD sensor geometry so user can set FL manually.
-    fn process_case1_rtmd_no_focal(&mut self, samples: &mut Vec<SampleInfo>, options: &crate::InputOptions, video_md: Option<&VideoMetadata>) {
+    fn rtmd_unit_pixel_focal_length(&self, samples: &[SampleInfo], video_md: Option<&VideoMetadata>) -> Option<f64> {
         let resolution_w = video_md.map(|v| v.width as u32).unwrap_or(0);
-        if resolution_w == 0 { return; }
+        if resolution_w == 0 { return None; }
 
         // Extract PixelPitch and CaptureAreaSize from first sample
-        let unit_px_fl = samples.first()
+        samples.first()
             .and_then(|s| s.tag_map.as_ref())
             .and_then(|map| {
                 let imager = map.get(&GroupId::Imager)?;
@@ -341,8 +347,14 @@ impl Sony {
                     }
                     _ => None,
                 }
-            });
+            })
+    }
 
+    /// Case 1: RTMD exists but FocalLength = 0.
+    /// Compute unit_pixel_focal_length from RTMD sensor geometry so user can set FL manually.
+    fn process_case1_rtmd_no_focal(&mut self, samples: &mut Vec<SampleInfo>, options: &crate::InputOptions, video_md: Option<&VideoMetadata>) {
+        if video_md.map(|v| v.width as u32).unwrap_or(0) == 0 { return; }
+        let unit_px_fl = self.rtmd_unit_pixel_focal_length(samples, video_md);
         if let Some(upfl) = unit_px_fl {
             for sample in samples.iter_mut() {
                 if let Some(ref mut map) = sample.tag_map {
