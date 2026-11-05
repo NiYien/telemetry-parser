@@ -1161,6 +1161,10 @@ fn decode_mxf_utf16(data: &[u8]) -> Option<String> {
 }
 
 pub fn parse_tags(data: &[u8], options: &crate::InputOptions, map: &mut GroupedTagMap) -> Result<()> {
+    parse_tag_container(data, options, map, &mut None)
+}
+
+fn parse_tag_container<'a>(data: &'a [u8], options: &crate::InputOptions, map: &mut GroupedTagMap, imu_counts: &mut Option<&'a [u8]>) -> Result<()> {
     let mut slice = Cursor::new(data);
     let datalen = data.len() as usize;
 
@@ -1181,20 +1185,26 @@ pub fn parse_tags(data: &[u8], options: &crate::InputOptions, map: &mut GroupedT
         let tag_data = &data[pos..(pos + len)];
         slice.seek(SeekFrom::Current(len as i64))?;
         if tag == 0x8300 { // Container
-            parse_tags(tag_data, options, map)?;
+            parse_tag_container(tag_data, options, map, imu_counts)?;
             continue;
         }
+        let tag_data = match tag {
+            0xe21e => { *imu_counts = Some(tag_data); tag_data }
+            0xe21f => cndm_tags::imu_readings(tag_data, imu_counts.and_then(|counts| counts.first().copied())),
+            0xe220 => cndm_tags::imu_readings(tag_data, imu_counts.and_then(|counts| counts.get(1).copied())),
+            _ => tag_data,
+        };
         let mut tag_info = if tag > 0xe000 { //
             get_tag(tag, tag_data)
         } else {
             sony::rtmd_tags::get_tag(tag, tag_data)
         };
         tag_info.native_id = Some(tag as u32);
+        let has_timestamp = tag == 0xe227 && tag_info.id == TagId::TimestampMs;
 
         util::insert_tag(map, tag_info, options);
 
-        // For 0xE227 (Timestamp), also extract and store timezone info
-        if tag == 0xE227 {
+        if has_timestamp {
             if let Some(tz_str) = cndm_tags::extract_timezone(tag_data) {
                 let tz_tag = tag!(parsed GroupId::Default, TagId::Custom("CndmTimezone".into()), "CNDM Timezone offset", String, |v| v.to_string(), tz_str, Vec::new());
                 util::insert_tag(map, tz_tag, options);
@@ -2005,6 +2015,70 @@ mod tests {
                 assert!(record.is_none(), "Existing no-database behavior must be preserved");
             }
         }
+    }
+
+    #[test]
+    fn cndm_imu_count_preserves_zero_readings_and_axes() {
+        let gyro = [0x3c, 0, 0x40, 0, 0x42, 0]; // Half floats 1, 2, 3.
+        let mut data = vec![0xe2, 0x1e, 0, 3, 2, 3, 0, 0x83, 0, 0, 44];
+        for tag in [0x1f, 0x20] {
+            data.extend([0xe2, tag, 0, 18]);
+            data.extend(gyro);
+            data.extend([0; 12]);
+        }
+        let mut map = GroupedTagMap::new();
+        parse_tags(&data, &InputOptions::default(), &mut map).unwrap();
+        let gyro: &Vec<Vector3<f32>> = map[&GroupId::Gyroscope].get_t(TagId::Data).unwrap();
+        let accel: &Vec<Vector3<f32>> = map[&GroupId::Accelerometer].get_t(TagId::Data).unwrap();
+        assert_eq!(gyro.len(), 2);
+        assert_eq!(accel.len(), 3);
+        assert_eq!([gyro[0].x, gyro[0].y, gyro[0].z], [1.0, 2.0, 3.0]);
+        assert_eq!([gyro[1].x, gyro[1].y, gyro[1].z], [0.0; 3]);
+        assert_eq!([accel[0].x, accel[0].y, accel[0].z], [-1.0, 2.0, 3.0]);
+        assert_eq!([accel[2].x, accel[2].y, accel[2].z], [0.0; 3]);
+    }
+
+    #[test]
+    fn cndm_imu_without_usable_count_only_trims_trailing_padding() {
+        let nonzero = [0x3c, 0, 0, 0, 0, 0];
+        for count in [None, Some(0), Some(0xff)] {
+            let mut data = Vec::new();
+            if let Some(count) = count {
+                data.extend([0xe2, 0x1e, 0, 1, count]);
+            }
+            data.extend([0xe2, 0x1f, 0, 24]);
+            data.extend(nonzero);
+            data.extend([0; 6]);
+            data.extend(nonzero);
+            data.extend([0; 6]);
+            let mut map = GroupedTagMap::new();
+            parse_tags(&data, &InputOptions::default(), &mut map).unwrap();
+            let gyro: &Vec<Vector3<f32>> = map[&GroupId::Gyroscope].get_t(TagId::Data).unwrap();
+            let expected: &[f32] = if count == Some(0) { &[] } else { &[1.0, 0.0, 1.0] };
+            assert_eq!(gyro.iter().map(|reading| reading.x).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn cndm_invalid_date_does_not_replace_valid_clip_timestamp() {
+        let timestamp = [0xe2, 0x27, 0, 13, 0, 0, 8, 0, 0x07, 0xe8, 2, 29, 12, 34, 56, 0xff, 0xff];
+        let mut map = GroupedTagMap::new();
+        parse_tags(&timestamp, &InputOptions::default(), &mut map).unwrap();
+
+        for (index, invalid) in [(10, 13), (11, 30), (12, 24), (15, 4)] {
+            let mut bad = timestamp;
+            bad[6] = 9;
+            bad[index] = invalid;
+            let mut invalid_map = GroupedTagMap::new();
+            parse_tags(&bad, &InputOptions::default(), &mut invalid_map).unwrap();
+            assert!(!invalid_map.contains_key(&GroupId::Default));
+            parse_tags(&bad, &InputOptions::default(), &mut map).unwrap();
+        }
+
+        let default = &map[&GroupId::Default];
+        assert_eq!(default.get_t(TagId::TimestampMs) as Option<&f64>, Some(&1_709_210_096_000.0));
+        let timezone: &String = default.get_t(TagId::Custom("CndmTimezone".into())).unwrap();
+        assert_eq!(timezone, "+08:00");
     }
 
     #[test]

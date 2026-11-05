@@ -16,7 +16,7 @@ pub fn get_tag(tag: u16, tag_data: &[u8]) -> TagDescription {
         0xe109 => tag!(Lens,      DisplayName,                                        "Lens Type",                               String, |v| v.to_string(),               |d| read_utf8(d), tag_data),
         0xe10d => tag!(Lens,      LensZoomNative,                                     "LensZoom (Actual Focal Length)",          f32,    "{:.2} mm",                      |d| Ok(d.read_u32::<BigEndian>()? as f32 / 100.0), tag_data),
         0xe115 => tag!(Lens,      TagId::Custom("FocusPosition".into()),              "Focus Position (meters)",                 f32,    "{:.3} m",                       |d| Ok(d.read_f32::<BigEndian>()?), tag_data),
-        0xe117 => tag!(Lens,      TagId::Custom("FocalLengthNative".into()),          "Focal Length (native)",                   f32,    "{:.2} mm",                      |d| Ok(d.read_u32::<BigEndian>()? as f32), tag_data),
+        0xe117 => tag!(Lens,      TagId::Custom("FocalLengthNative".into()),          "Focal Length (native)",                   f32,    "{:.2} mm",                      |d| Ok(d.read_u32::<BigEndian>()? as f32 / 10.0), tag_data),
         0xe118 => tag!(Lens,      LensZoom35mm,                                       "LensZoom (35mm Still Camera Equivalent)", f32,    "{:.2} mm",                      |d| Ok(d.read_u32::<BigEndian>()? as f32/ 10.0), tag_data),
         0xe119 => tag!(Lens,      Data2,                                              "Lens Make",                               String, |v| v.to_string(),               |d| read_utf8(d), tag_data),
         0xe11e => tag!(Lens,      FocalLength,                                        "Focal length",                            f32,    "{:.2} mm",                      |d| Ok(d.read_f32::<BigEndian>()?), tag_data),
@@ -50,9 +50,6 @@ pub fn get_tag(tag: u16, tag_data: &[u8]) -> TagDescription {
                 let x = d.read_u16::<BigEndian>()?;
                 let y = d.read_u16::<BigEndian>()?;
                 let z = d.read_u16::<BigEndian>()?;
-                if x == 0 && y == 0 && z == 0 {
-                    continue;
-                }
                 ret.push(Vector3 {
                     x: half::f16::from_bits(x).to_f32(),
                     y: half::f16::from_bits(y).to_f32(),
@@ -67,9 +64,6 @@ pub fn get_tag(tag: u16, tag_data: &[u8]) -> TagDescription {
                 let x = d.read_u16::<BigEndian>()?;
                 let y = d.read_u16::<BigEndian>()?;
                 let z = d.read_u16::<BigEndian>()?;
-                if x == 0 && y == 0 && z == 0 {
-                    continue;
-                }
                 // Canon accelerometer raw X has the opposite polarity from the gyroscope.
                 // Flip only X before applying the shared yxZ orientation.
                 ret.push(Vector3 {
@@ -80,32 +74,11 @@ pub fn get_tag(tag: u16, tag_data: &[u8]) -> TagDescription {
             }
             Ok(ret)
         }, tag_data),
-        // NOTE: The date/time fields below are LOCAL time, but and_utc().timestamp_millis() interprets them as UTC.
-        // The resulting TimestampMs value is "local time naively treated as UTC millis", NOT true UTC.
-        // Canon process_map() reverses this by applying the TZ offset to recover both local and true UTC.
-        0xe227 => tag!(Default, TimestampMs, "Timestamp per frame", f64, "{:?}", |d| {
-            let _tz_dst      = d.read_u8()?; // 0 - standard time, 1 - Summertime
-            let _tz_hour_sign = d.read_u8()?; // 0: Positive number (Local time is faster than UTC); 1: Negative number (Local time is behind UTC)
-            let _tz_hour      = d.read_u8()?; // Absolute difference in time with the UTC (Hour). Note: FF is invalid value.
-            let _tz_minute    = d.read_u8()?; // Absolute difference in time with the UTC (Minute). Note: FF is invalid value.
-            let year         = d.read_u16::<BigEndian>()?; // 0 to 9999: AD
-            let month        = d.read_u8()?; // 1 to 12: Month
-            let day          = d.read_u8()?; // 1 to 31: Day
-            let hour         = d.read_u8()?; // 0 to 23: Hour
-            let minute       = d.read_u8()?; // 0 to 59: Minute
-            let second       = d.read_u8()?; // 0 to 59: Second
-            let mut millisecond  = d.read_u16::<BigEndian>()?; // 0 to 999: Millisecond; Note: FFFF is invalid value.
-            if millisecond == 0xFFFF {
-                millisecond = 0;
-            }
-
-            //dbg!(year, month, day, hour, minute, second, millisecond);
-
-            let date = chrono::NaiveDate::from_ymd_opt(year as _, month as _, day as _).unwrap();
-            let datetime = date.and_hms_milli_opt(hour as _, minute as _, second as _, millisecond as _).unwrap();
-
-            Ok(datetime.and_utc().timestamp_millis() as f64)
-        }, tag_data),
+        // Validate before inserting the typed tag: a failed lazy parse would read as epoch zero.
+        0xe227 => match read_timestamp(tag_data) {
+            Ok(timestamp) => tag!(parsed Default, TimestampMs, "Timestamp per frame", f64, |v| format!("{v:?}"), timestamp, tag_data),
+            Err(_) => tag!(UnknownGroup(0), Unknown(tag as u32), "Unknown", tag_data),
+        },
         0xe121 => tag!(Lens, Distortion, "OpenCV distortion param", Vec_f32, "{:?}", |d| {
             let mut data = Vec::with_capacity(8);
             for _ in 0..8 {
@@ -146,6 +119,41 @@ pub fn get_tag(tag: u16, tag_data: &[u8]) -> TagDescription {
 }
 
 // Helper functions
+
+pub(super) fn imu_readings(data: &[u8], count: Option<u8>) -> &[u8] {
+    const READING_BYTES: usize = 6;
+    if let Some(count) = count.map(usize::from).filter(|&count| count <= data.len() / READING_BYTES) {
+        return &data[..count * READING_BYTES];
+    }
+
+    let mut readings = data.chunks_exact(READING_BYTES);
+    if !readings.remainder().is_empty() {
+        return data;
+    }
+    // Without a usable count, only zeros after the last reading can be treated as padding.
+    let count = readings.rposition(|reading| reading != [0; READING_BYTES]).map_or(0, |last| last + 1);
+    &data[..count * READING_BYTES]
+}
+
+fn read_timestamp(data: &[u8]) -> Result<f64> {
+    let mut d = Cursor::new(data);
+    d.set_position(4); // The timezone is decoded separately by extract_timezone.
+    let year = d.read_u16::<BigEndian>()?;
+    let month = d.read_u8()?;
+    let day = d.read_u8()?;
+    let hour = d.read_u8()?;
+    let minute = d.read_u8()?;
+    let second = d.read_u8()?;
+    let millisecond = match d.read_u16::<BigEndian>()? {
+        0xffff => 0,
+        value => value,
+    };
+    let datetime = chrono::NaiveDate::from_ymd_opt(year.into(), month.into(), day.into())
+        .and_then(|date| date.and_hms_milli_opt(hour.into(), minute.into(), second.into(), millisecond.into()))
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid Canon date or time"))?;
+    // Keep the camera's wall clock in TimestampMs. Canon handles its offset separately.
+    Ok(datetime.and_utc().timestamp_millis() as f64)
+}
 
 fn read_utf8(d: &mut Cursor::<&[u8]>) -> Result<String> {
     let v = d.get_ref().to_vec();
