@@ -28,6 +28,7 @@ mod ricoh;
 mod sigma;
 mod leica;
 mod panasonic;
+pub use panasonic::readout as lumix_readout;
 mod fujifilm;
 mod zcam;
 pub mod kinefinity;

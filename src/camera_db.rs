@@ -428,7 +428,7 @@ impl CameraDatabase {
         Some(Self::write_readout_result(result, map, options))
     }
 
-    fn write_readout_result(result: ReadoutResult, map: &mut crate::tags_impl::GroupedTagMap, options: &crate::InputOptions) -> f64 {
+    pub(crate) fn write_readout_result(result: ReadoutResult, map: &mut crate::tags_impl::GroupedTagMap, options: &crate::InputOptions) -> f64 {
         util::insert_tag(map, crate::tag!(parsed crate::tags_impl::GroupId::Imager, crate::tags_impl::TagId::FrameReadoutTime, "Frame readout time", f64, |v| format!("{:.4} ms", v), result.readout_time_ms, Vec::new()), options);
         if result.is_estimated {
             util::insert_tag(map, crate::tag!(parsed crate::tags_impl::GroupId::Imager, crate::tags_impl::TagId::Custom("readout_estimated".into()), "Readout time estimated", bool, |v| v.to_string(), true, Vec::new()), options);

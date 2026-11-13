@@ -207,6 +207,8 @@ impl BlackmagicBraw {
 
         let mut samples = Vec::new();
         let mut frame_rate = None;
+        let mut lumix_output_size = None;
+        let mut is_lumix = false;
         // First valid per-frame focal length (35mm-equivalent for Video Assist
         // source-camera BRAW), captured for the source-camera lens synthesis below.
         let mut equiv_focal: Option<f32> = None;
@@ -232,6 +234,12 @@ impl BlackmagicBraw {
                     }
                     self.original_manufacturer = Some(mfr.to_string());
                 }
+            }
+            is_lumix = self.original_manufacturer.as_deref().is_some_and(|m| Self::source_db_brand(m) == "LUMIX");
+            if is_lumix {
+                lumix_output_size = meta.get("crop_size").and_then(|v| v.as_array()).and_then(|size| {
+                    Some([size.first()?.as_f64()? as u32, size.get(1)?.as_f64()? as u32])
+                });
             }
             if let Some(fw) = meta.get("firmware_version").and_then(|x| x.as_str()) {
                 firmware_version = fw.to_string();
@@ -390,7 +398,7 @@ impl BlackmagicBraw {
 
                 if let Some(v) = md.get("sensor_rate").and_then(|v| v.as_array()) {
                     if v.len() == 2 {
-                        frame_rate = v[0].as_u64().zip(v[1].as_u64()).map(|(a, b)| a as f64 / b.max(1) as f64);
+                        frame_rate = v[0].as_u64().zip(v[1].as_u64()).filter(|&(_, b)| b != 0).map(|(a, b)| a as f64 / b as f64);
                     }
                 }
                 if let Some(sony) = &sony_metadata {
@@ -428,14 +436,29 @@ impl BlackmagicBraw {
         if let Some(fr) = frame_rate {
             util::insert_tag(&mut map, tag!(parsed GroupId::Default, TagId::FrameRate, "Frame rate", f64, |v| format!("{:?}", v), fr, vec![]), &options);
             if let Some(rs) = self.frame_readout_time {
-                if firmware_version == "7.9" && rs > (1000.0 / fr) {
+                if firmware_version == "7.9" && !is_lumix && rs > (1000.0 / fr) {
                     self.frame_readout_time = Some(rs / 2.0); // Bug in firmware v7.9.0
                 }
             }
         }
 
+        let lumix_readout_context = is_lumix.then(|| crate::panasonic::readout::ReadoutContext {
+                    pipeline: crate::panasonic::readout::Pipeline::Braw,
+                    output_size: lumix_output_size.unwrap_or_default(), capture_size: cap.map(|v| [v.0.round() as u32, v.1.round() as u32]),
+                    crop_mode: None, fps: frame_rate.unwrap_or(0.0),
+                    recorded_ms: self.frame_readout_time.filter(|v| v.is_finite() && *v > 0.0),
+                    dr_boost: false,
+                    dr_expansion: None,
+            });
+        if let Some(context) = &lumix_readout_context {
+            crate::panasonic::readout::store_context(context, &mut map, &options);
+            if source_camera.is_none() {
+                self.frame_readout_time = self.frame_readout_time.filter(|v| v.is_finite() && *v > 0.0);
+            }
+        }
+
         if let Some((brand, model_name, model_data)) = source_camera {
-            self.model = Some(model_name.clone());
+            let source_model_name = self.model.replace(model_name.clone());
             let readout_scale = model_data.extra.get("pc").and_then(|v| v.as_u64())
                 .filter(|pc| *pc > 0 && res_w > 0.0).map(|pc| (pc as f64 * 1.5).sqrt() / res_w);
 
@@ -468,13 +491,18 @@ impl BlackmagicBraw {
                         &brand, &model_name, 4240, 2392, &mut map, &options);
                 }
             }
-            if sony_metadata.is_none() && self.frame_readout_time.map_or(true, |v| v <= 0.0) {
+            if sony_metadata.is_none() {
                 if let Some(db) = source_db.as_ref() {
                     let tags = std::collections::HashMap::new();
                     let res_h = cap.map(|v| v.1.round() as u32).unwrap_or(0);
-                    if let Some(rt) = db.process_readout(&brand, &model_name, res_w.round() as u32, res_h,
-                        frame_rate.unwrap_or(0.0), readout_scale.unwrap_or(0.0), model_data.sw, &tags, &mut map, &options) {
-                        self.frame_readout_time = Some(rt);
+                    if let Some(context) = &lumix_readout_context {
+                        self.frame_readout_time = crate::panasonic::readout::process_readout(db, source_model_name.as_deref().unwrap_or(""),
+                            context, &tags, &mut map, &options);
+                    } else if self.frame_readout_time.map_or(true, |v| v <= 0.0) {
+                        if let Some(rt) = db.process_readout(&brand, &model_name, res_w.round() as u32, res_h,
+                            frame_rate.unwrap_or(0.0), readout_scale.unwrap_or(0.0), model_data.sw, &tags, &mut map, &options) {
+                            self.frame_readout_time = Some(rt);
+                        }
                     }
                 }
             }

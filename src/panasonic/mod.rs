@@ -13,6 +13,8 @@ use crate::tags_impl::*;
 use crate::tiff_ifd::{is_tiff_header, read_u16, read_u32, read_string, parse_ifd_entries};
 use memchr::memmem;
 
+pub mod readout;
+
 
 #[derive(Default)]
 pub struct Panasonic {
@@ -20,6 +22,9 @@ pub struct Panasonic {
     pub lens: Option<String>,
     frame_readout_time: Option<f64>,
     mvhd_creation_time: Option<String>,
+    readout_pipeline: readout::Pipeline,
+    panasonic_brand: bool,
+    normal_recording_rate: Option<f64>,
 }
 
 /// Data extracted from Panasonic TIFF/EXIF metadata.
@@ -30,6 +35,7 @@ struct PanasonicExifData {
     lens_model: Option<String>,
     focal_length_35mm: Option<u32>,
     dr_boost: bool,
+    dr_expansion: Option<bool>,
     datetime_original: Option<String>,
     offset_time_original: Option<String>,
     subsec_time_original: Option<String>,
@@ -92,6 +98,8 @@ impl Panasonic {
                 lens: None,
                 frame_readout_time: None,
                 mvhd_creation_time: util::extract_mvhd_creation_time(buffer),
+                panasonic_brand: pana_brand,
+                ..Default::default()
             });
         }
         None
@@ -125,6 +133,13 @@ impl Panasonic {
 
         // First find moov atom
         let moov_data = self.find_moov_data(stream)?;
+        let (pipeline, has_audio_samples) = readout::recording_tracks(&moov_data, self.panasonic_brand);
+        self.readout_pipeline = pipeline;
+        self.normal_recording_rate = if has_audio_samples {
+            readout::progressive_recording_rate(&moov_data)
+        } else {
+            None
+        };
         let mut cursor = Cursor::new(moov_data.as_slice());
         let moov_len = moov_data.len() as u64;
 
@@ -204,6 +219,19 @@ impl Panasonic {
         let resolution_w = video_md.map(|v| v.width as u32).unwrap_or(0);
         let resolution_h = video_md.map(|v| v.height as u32).unwrap_or(0);
         let fps = video_md.map(|v| v.fps).unwrap_or(0.0);
+        let readout_context = readout::ReadoutContext {
+            pipeline: self.readout_pipeline,
+            output_size: [resolution_w, resolution_h], capture_size: None,
+            crop_mode: exif.crop_mode,
+            // VFR/S&Q recordings omit audio. Without a capture-rate tag, the
+            // playback rate of a silent recording may describe slow motion.
+            fps: exif.record_frame_rate.filter(|v| *v > 0).map(f64::from)
+                .or(self.normal_recording_rate.filter(|rate| (*rate - fps).abs() < 0.01)).unwrap_or(0.0),
+            recorded_ms: None,
+            dr_boost: exif.dr_boost,
+            dr_expansion: exif.dr_expansion,
+        };
+        readout::store_context(&readout_context, map, options);
 
         // Write video resolution
         if resolution_w > 0 {
@@ -315,15 +343,13 @@ impl Panasonic {
                     }
 
                     // Readout: build tags with dr_boost
-                    if self.frame_readout_time.is_none() {
+                    {
                         let mut tags = std::collections::HashMap::new();
                         if exif.dr_boost {
                             tags.insert("dr_boost".to_string(), serde_json::Value::Bool(true));
                         }
-                        let s35 = scale_35mm.unwrap_or(0.0);
-                        if let Some(rt) = db.process_readout("LUMIX", model_name, resolution_w, resolution_h, fps, s35, sensor_w, &tags, map, options) {
-                            self.frame_readout_time = Some(rt);
-                        }
+                        self.frame_readout_time = readout::process_readout(&db, raw_model, &readout_context,
+                            &tags, map, options);
                     }
 
                     // Creation date
@@ -541,6 +567,14 @@ fn parse_tiff_ifd(tiff_data: &[u8]) -> Result<PanasonicExifData> {
                                             result.crop_mode = Some(v);
                                         }
                                     }
+                                }
+                                // S1RII records Dynamic Range Expansion as an inline BYTE.
+                                0x00FB if typ == 1 && count == 1 && result.model.as_deref() == Some("DC-S1RM2") => {
+                                    result.dr_expansion = match value_data.first() {
+                                        Some(0) => Some(false),
+                                        Some(1) => Some(true),
+                                        _ => None,
+                                    };
                                 }
                                 0x00FB => { // DynamicRangeBoost: u16, 1=ON
                                     if typ == 3 && value_data.len() >= 2 {

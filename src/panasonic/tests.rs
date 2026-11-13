@@ -2,6 +2,42 @@
 
 use super::*;
 
+#[test]
+fn lumix_readout_native_entry_uses_capture_rate_and_keeps_focal_geometry() {
+    let dir = std::env::temp_dir().join(format!("lumix-native-readout-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let value = serde_json::json!({
+        "models":{"S1H":{"sw":35.6,"readout_scans":{
+            "references":[{"id":"s35","pipeline":"camera_video","output_size":[4096,2160],
+                "crop_mode":2,"scan_size":[4096,2160],"measured_fps":[24,60],"ms":13.9}],
+            "modes":[{"pipeline":"camera_video","output_size":[4096,2160],"crop_mode":2,
+                "scan_size":[4096,2160],"fps":[24,25,30,50,60],"reference":"s35"}]
+        }}},"readout":{"columns":["4K60"],"data":{"S1H":[14.3]}}
+    });
+    std::fs::write(dir.join("lumix.json"),serde_json::to_vec(&value).unwrap()).unwrap();
+    let options=InputOptions {camera_db_path:Some(dir.to_string_lossy().into_owned()),..Default::default()};
+    let video=VideoMetadata {width:4096,height:2160,fps:25.0,duration_s:1.0,rotation:0};
+    let exif=PanasonicExifData {model:Some("S1H".into()),focal_length:Some(50.0),
+        focal_length_35mm:Some(75),crop_mode:Some(2),record_frame_rate:Some(60),..Default::default()};
+    let mut parser=Panasonic {readout_pipeline:readout::Pipeline::CameraVideo,..Default::default()};let mut map=GroupedTagMap::new();
+    parser.process_map(&mut map,&options,Some(&video),&exif);
+    assert_eq!(parser.frame_readout_time(),Some(13.9));
+    let metadata=map[&GroupId::Default].get_t(TagId::Metadata) as Option<&serde_json::Value>;
+    let context:readout::ReadoutContext=serde_json::from_value(metadata.unwrap()[readout::CONTEXT_KEY].clone()).unwrap();
+    assert_eq!(context.pipeline,readout::Pipeline::CameraVideo);assert_eq!(context.fps,60.0);
+    let pixel=map[&GroupId::Lens].get_t(TagId::PixelFocalLength) as Option<&f32>;
+    assert!((pixel.unwrap()-8533.333).abs()<0.002);
+    let mut silent = Panasonic {readout_pipeline:readout::Pipeline::CameraVideo,..Default::default()};
+    let no_rate = PanasonicExifData {record_frame_rate:None,model:exif.model.clone(),crop_mode:exif.crop_mode,..Default::default()};
+    silent.process_map(&mut GroupedTagMap::new(),&options,Some(&video),&no_rate);
+    assert_eq!(silent.frame_readout_time(),None);
+    let mut without_database=GroupedTagMap::new();
+    parser.process_map(&mut without_database,&InputOptions::default(),Some(&video),&exif);
+    let metadata=without_database[&GroupId::Default].get_t(TagId::Metadata) as Option<&serde_json::Value>;
+    assert_eq!(metadata.unwrap()[readout::CONTEXT_KEY]["pipeline"],"camera_video");
+    std::fs::remove_file(dir.join("lumix.json")).unwrap();std::fs::remove_dir(dir).unwrap();
+}
+
 fn entry(data: &mut [u8], pos: usize, tag: u16, typ: u16, count: u32, value: u32) {
     data[pos..pos + 2].copy_from_slice(&tag.to_le_bytes());
     data[pos + 2..pos + 4].copy_from_slice(&typ.to_le_bytes());
