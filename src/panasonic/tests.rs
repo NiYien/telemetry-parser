@@ -12,7 +12,8 @@ fn lumix_readout_native_entry_uses_capture_rate_and_keeps_focal_geometry() {
                 "crop_mode":2,"scan_size":[4096,2160],"measured_fps":[24,60],"ms":13.9}],
             "modes":[{"pipeline":"camera_video","output_size":[4096,2160],"crop_mode":2,
                 "scan_size":[4096,2160],"fps":[24,25,30,50,60],"reference":"s35"}]
-        }}},"readout":{"columns":["4K60"],"data":{"S1H":[14.3]}}
+        }}, "S9":{"sw":35.6}},
+        "readout":{"columns":["4K60","4K24","8K30"],"data":{"S1H":[14.3,24.2,null],"S9":[null,null,-22]}}
     });
     std::fs::write(dir.join("lumix.json"),serde_json::to_vec(&value).unwrap()).unwrap();
     let options=InputOptions {camera_db_path:Some(dir.to_string_lossy().into_owned()),..Default::default()};
@@ -29,8 +30,18 @@ fn lumix_readout_native_entry_uses_capture_rate_and_keeps_focal_geometry() {
     assert!((pixel.unwrap()-8533.333).abs()<0.002);
     let mut silent = Panasonic {readout_pipeline:readout::Pipeline::CameraVideo,..Default::default()};
     let no_rate = PanasonicExifData {record_frame_rate:None,model:exif.model.clone(),crop_mode:exif.crop_mode,..Default::default()};
-    silent.process_map(&mut GroupedTagMap::new(),&options,Some(&video),&no_rate);
-    assert_eq!(silent.frame_readout_time(),None);
+    let mut silent_map = GroupedTagMap::new();
+    silent.process_map(&mut silent_map,&options,Some(&video),&no_rate);
+    assert_eq!(silent.frame_readout_time(),Some(24.2));
+    assert_eq!(GetWithType::<bool>::get_t(&silent_map[&GroupId::Imager], TagId::Custom("readout_estimated".into())), Some(&true));
+
+    let mut s9 = Panasonic { readout_pipeline: readout::Pipeline::CameraVideo, normal_recording_rate: Some(29.97), ..Default::default() };
+    let open_gate = VideoMetadata { width: 5952, height: 3968, fps: 30000.0 / 1001.0, ..video };
+    let full = PanasonicExifData { model: Some("S9".into()), crop_mode: Some(1), ..Default::default() };
+    let mut open_gate_map = GroupedTagMap::new();
+    s9.process_map(&mut open_gate_map, &options, Some(&open_gate), &full);
+    assert_eq!(s9.frame_readout_time(), Some(22.0));
+    assert_eq!(GetWithType::<bool>::get_t(&open_gate_map[&GroupId::Imager], TagId::Custom("readout_estimated".into())), Some(&true));
     let mut without_database=GroupedTagMap::new();
     parser.process_map(&mut without_database,&InputOptions::default(),Some(&video),&exif);
     let metadata=without_database[&GroupId::Default].get_t(TagId::Metadata) as Option<&serde_json::Value>;

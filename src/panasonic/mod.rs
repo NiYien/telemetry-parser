@@ -348,8 +348,10 @@ impl Panasonic {
                         if exif.dr_boost {
                             tags.insert("dr_boost".to_string(), serde_json::Value::Bool(true));
                         }
-                        self.frame_readout_time = readout::process_readout(&db, raw_model, &readout_context,
-                            &tags, map, options);
+                        self.frame_readout_time = readout::resolve_readout_or_estimate(
+                            &db, raw_model, Some(&readout_context), [resolution_w, resolution_h], fps,
+                            scale_35mm.unwrap_or_default(), &tags,
+                        ).map(|r| crate::camera_db::CameraDatabase::write_readout_result(r, map, options));
                     }
 
                     // Creation date

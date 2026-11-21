@@ -200,6 +200,7 @@ impl ScanData {
     }
 }
 
+/// Match a recorded time or a mode-specific reference.
 pub fn resolve_readout(
     db: &CameraDatabase,
     model: &str,
@@ -300,6 +301,47 @@ pub fn resolve_readout(
     })
 }
 
+/// Prefer source timing, then estimate from the camera's legacy resolution/FPS table.
+pub fn resolve_readout_or_estimate(
+    db: &CameraDatabase,
+    model: &str,
+    context: Option<&ReadoutContext>,
+    video_size: [u32; 2],
+    video_fps: f64,
+    scale_35mm: f64,
+    tags: &HashMap<String, serde_json::Value>,
+) -> Option<ReadoutResult> {
+    if let Some(result) = context.and_then(|ctx| resolve_readout(db, model, ctx, tags)) {
+        return Some(result);
+    }
+
+    let (name, data) = db.find_model("LUMIX", model)?;
+    let capture = context
+        .filter(|c| c.pipeline == Pipeline::Braw)
+        .and_then(|c| c.capture_size)
+        .filter(|s| valid_size(*s));
+    let [w, h] = capture
+        .or_else(|| context.map(|c| c.output_size).filter(|s| valid_size(*s)))
+        .unwrap_or(video_size);
+    let fps = context.map(|c| c.fps).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(video_fps);
+    // Video Assist used the captured sensor width for the legacy crop adjustment.
+    let scale = capture.and_then(|s| {
+        let pixels = data.extra.get("pc")?.as_u64()?;
+        Some((pixels as f64 * 1.5).sqrt() / s[0] as f64)
+    }).unwrap_or(scale_35mm);
+    let mut boosted_tags;
+    let tags = if context.is_some_and(|c| c.dr_boost) {
+        boosted_tags = tags.clone();
+        boosted_tags.insert("dr_boost".into(), true.into());
+        &boosted_tags
+    } else {
+        tags
+    };
+    let mut result = db.lookup_readout("LUMIX", name, w, h, fps, scale, data.sw, None, tags)?;
+    result.is_estimated = true;
+    Some(result)
+}
+
 pub(crate) fn store_context(
     context: &ReadoutContext,
     map: &mut GroupedTagMap,
@@ -327,7 +369,7 @@ pub fn process_readout(
     map: &mut GroupedTagMap,
     options: &crate::InputOptions,
 ) -> Option<f64> {
-    let result = resolve_readout(db, model, context, tags)?;
+    let result = resolve_readout_or_estimate(db, model, Some(context), context.output_size, context.fps, 0.0, tags)?;
     Some(CameraDatabase::write_readout_result(result, map, options))
 }
 
