@@ -732,8 +732,8 @@ impl Canon {
                                         }
                                     };
                                     let readout = if canon_sraw && matched_name == "R5 Mark II" {
-                                        // A missing SRAW preset must not fall back to the ordinary 4K scan.
-                                        sraw::process_readout(&db, matched_name, record_fps.unwrap_or(fps), map, options)
+                                        sraw::process_readout(&db, matched_name, (resolution_w_video, resolution_h_video),
+                                            record_fps.unwrap_or(fps), sensor_w, map, options)
                                     } else {
                                         db.process_readout("CANON", matched_name, readout_w, readout_h, record_fps.unwrap_or(fps), 0.0, sensor_w, &tags, map, options)
                                     };

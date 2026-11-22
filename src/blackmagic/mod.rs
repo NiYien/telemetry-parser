@@ -207,6 +207,7 @@ impl BlackmagicBraw {
 
         let mut samples = Vec::new();
         let mut frame_rate = None;
+        let mut playback_fps = None;
         let mut lumix_output_size = None;
         let mut is_lumix = false;
         // First valid per-frame focal length (35mm-equivalent for Video Assist
@@ -389,7 +390,10 @@ impl BlackmagicBraw {
             util::insert_tag(&mut map, tag!(parsed GroupId::Lens, TagId::Custom("focal_length_estimated".into()), "Focal length estimated", bool, |v| v.to_string(), true, vec![]), &options);
         }
 
-        let _ = util::get_track_samples(stream, size, mp4parse::TrackType::Video, true, Some(8192), |mut info: SampleInfo, data: &[u8], file_position: u64, _video_md: Option<&VideoMetadata>| {
+        let _ = util::get_track_samples(stream, size, mp4parse::TrackType::Video, true, Some(8192), |mut info: SampleInfo, data: &[u8], file_position: u64, video_md: Option<&VideoMetadata>| {
+            if info.sample_index == 0 {
+                playback_fps = video_md.map(|md| md.fps).filter(|fps| *fps > 0.0);
+            }
             if size > 0 {
                 progress_cb(file_position as f64 / size as f64 / 3.0);
             }
@@ -496,8 +500,11 @@ impl BlackmagicBraw {
                     let tags = std::collections::HashMap::new();
                     let res_h = cap.map(|v| v.1.round() as u32).unwrap_or(0);
                     if let Some(context) = &lumix_readout_context {
-                        self.frame_readout_time = crate::panasonic::readout::process_readout(db, source_model_name.as_deref().unwrap_or(""),
-                            context, &tags, &mut map, &options);
+                        let result = crate::panasonic::readout::resolve_readout_or_estimate(
+                            db, source_model_name.as_deref().unwrap_or(""), Some(context), context.output_size,
+                            playback_fps.or(options.video_fps).unwrap_or_default(), 0.0, &tags,
+                        );
+                        self.frame_readout_time = result.map(|r| crate::camera_db::CameraDatabase::write_readout_result(r, &mut map, &options));
                     } else if self.frame_readout_time.map_or(true, |v| v <= 0.0) {
                         if let Some(rt) = db.process_readout(&brand, &model_name, res_w.round() as u32, res_h,
                             frame_rate.unwrap_or(0.0), readout_scale.unwrap_or(0.0), model_data.sw, &tags, &mut map, &options) {

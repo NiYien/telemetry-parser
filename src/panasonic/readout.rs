@@ -323,7 +323,6 @@ pub fn resolve_readout_or_estimate(
     let [w, h] = capture
         .or_else(|| context.map(|c| c.output_size).filter(|s| valid_size(*s)))
         .unwrap_or(video_size);
-    let fps = context.map(|c| c.fps).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(video_fps);
     // Video Assist used the captured sensor width for the legacy crop adjustment.
     let scale = capture.and_then(|s| {
         let pixels = data.extra.get("pc")?.as_u64()?;
@@ -337,7 +336,11 @@ pub fn resolve_readout_or_estimate(
     } else {
         tags
     };
-    let mut result = db.lookup_readout("LUMIX", name, w, h, fps, scale, data.sw, None, tags)?;
+    let lookup = |fps| db.lookup_readout("LUMIX", name, w, h, fps, scale, data.sw, None, tags);
+    let mut result = context.map(|c| c.fps)
+        .filter(|fps| fps.is_finite() && *fps > 0.0 && *fps != video_fps)
+        .and_then(lookup)
+        .or_else(|| lookup(video_fps))?;
     result.is_estimated = true;
     Some(result)
 }
@@ -369,7 +372,8 @@ pub fn process_readout(
     map: &mut GroupedTagMap,
     options: &crate::InputOptions,
 ) -> Option<f64> {
-    let result = resolve_readout_or_estimate(db, model, Some(context), context.output_size, context.fps, 0.0, tags)?;
+    let result = resolve_readout_or_estimate(db, model, Some(context), context.output_size,
+        options.video_fps.unwrap_or(context.fps), 0.0, tags)?;
     Some(CameraDatabase::write_readout_result(result, map, options))
 }
 

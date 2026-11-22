@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::{camera_db::CameraDatabase, tags_impl::*, InputOptions};
+use crate::{camera_db::{CameraDatabase, ReadoutResult}, tags_impl::*, InputOptions};
 
-pub(super) fn process_readout(db: &CameraDatabase, model: &str, fps: f64, map: &mut GroupedTagMap, options: &InputOptions) -> Option<f64> {
-    // Only known recording rates may select a SRAW preset. Never borrow an ordinary 4K value.
+fn lookup_preset(db: &CameraDatabase, model: &str, fps: f64) -> Option<ReadoutResult> {
     let rate = [24, 25, 30, 50, 60].into_iter().find(|rate| {
         let rate = *rate as f64;
-        fps.is_finite() && ((fps - rate).abs() < 0.01
-            || (matches!(rate as u32, 24 | 30 | 60) && (fps - rate * 1000.0 / 1001.0).abs() < 0.01))
+        (fps - rate).abs() < 0.01
+            || (matches!(rate as u32, 24 | 30 | 60) && (fps - rate * 1000.0 / 1001.0).abs() < 0.01)
     })?;
     let prefix = format!("SRAW{rate}:");
     let values = db.get_brand("CANON")?.readout.additional.get(model)?;
@@ -16,11 +15,21 @@ pub(super) fn process_readout(db: &CameraDatabase, model: &str, fps: f64, map: &
     if !readout.is_finite() || readout <= 0.0 || readout >= 1000.0 / fps {
         return None;
     }
-    crate::util::insert_tag(map, crate::tag!(parsed GroupId::Imager, TagId::FrameReadoutTime, "Frame readout time", f64, |v| format!("{v:.4} ms"), readout, Vec::new()), options);
-    if value < 0.0 {
-        crate::util::insert_tag(map, crate::tag!(parsed GroupId::Imager, TagId::Custom("readout_estimated".into()), "Readout time estimated", bool, |v| v.to_string(), true, Vec::new()), options);
+    Some(ReadoutResult { readout_time_ms: readout, is_estimated: value < 0.0 })
+}
+
+pub(super) fn process_readout(db: &CameraDatabase, model: &str, video_size: (u32, u32), fps: f64, sensor_w: f32, map: &mut GroupedTagMap, options: &InputOptions) -> Option<f64> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
     }
-    Some(readout)
+    let result = lookup_preset(db, model, fps).or_else(|| {
+        // SRAW borrows the ordinary 4K column, even if CNDM describes a larger sensor area.
+        let mut estimate = db.lookup_readout("CANON", model, video_size.0, video_size.1,
+            fps, 0.0, sensor_w, None, &Default::default())?;
+        estimate.is_estimated = true;
+        Some(estimate)
+    })?;
+    Some(CameraDatabase::write_readout_result(result, map, options))
 }
 
 #[cfg(test)]
@@ -96,19 +105,27 @@ mod tests {
         }
     }
     #[test]
-    fn crm_sraw_keeps_native_readout_and_does_not_guess_with_old_or_invalid_data() {
+    fn crm_sraw_keeps_native_readout_and_estimates_from_4k_without_a_usable_preset() {
         let db = Database::new(presets());
         let (canon, samples) = parse("R5 Mark II",true,true,true,4096,2160,29.97,&db.options(),Some(13.25));
         assert_eq!(canon.frame_readout_time(), Some(13.25));
         assert!(!samples[0].tag_map.as_ref().unwrap()[&GroupId::Imager].contains_key(&TagId::Custom("readout_estimated".into())));
-        for fps in [0.0, -1.0, f64::NAN, f64::INFINITY, 24.975, 48.0, 49.95, 100.0, 120.0] {
+        for fps in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let (canon, _) = parse("R5 Mark II",true,true,true,4096,2160,fps,&db.options(),None);
             assert_eq!(canon.frame_readout_time(), None, "fps={fps}");
         }
+        for fps in [24.975, 48.0, 49.95, 100.0, 120.0] {
+            let (canon, samples) = parse("R5 Mark II",true,true,true,4096,2160,fps,&db.options(),None);
+            assert_eq!(canon.frame_readout_time(), Some(9.7), "fps={fps}");
+            assert_eq!(samples[0].tag_map.as_ref().unwrap()[&GroupId::Imager].get_t(TagId::Custom("readout_estimated".into())) as Option<&bool>, Some(&true));
+        }
         for values in [serde_json::json!([]), serde_json::json!(["Fine:17.3"]), serde_json::json!(["SRAW30:NaN"]), serde_json::json!(["SRAW30:0"]), serde_json::json!(["SRAW30:40"])] {
             let db = Database::new(values);
-            let (canon, _) = parse("R5 Mark II",true,true,true,4096,2160,29.97,&db.options(),None);
-            assert_eq!(canon.frame_readout_time(), None);
+            let (canon, samples) = parse("R5 Mark II",true,true,true,4096,2160,29.97,&db.options(),None);
+            assert_eq!(canon.frame_readout_time(), Some(9.7));
+            let imager = &samples[0].tag_map.as_ref().unwrap()[&GroupId::Imager];
+            assert_eq!(imager.get_t(TagId::FrameReadoutTime) as Option<&f64>, Some(&9.7));
+            assert_eq!(imager.get_t(TagId::Custom("readout_estimated".into())) as Option<&bool>, Some(&true));
         }
         let (canon, samples) = parse("R5 Mark II",true,true,true,4096,2160,29.97,&InputOptions::default(),None);
         assert_eq!(canon.frame_readout_time(), None);

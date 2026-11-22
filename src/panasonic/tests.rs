@@ -35,6 +35,17 @@ fn lumix_readout_native_entry_uses_capture_rate_and_keeps_focal_geometry() {
     assert_eq!(silent.frame_readout_time(),Some(24.2));
     assert_eq!(GetWithType::<bool>::get_t(&silent_map[&GroupId::Imager], TagId::Custom("readout_estimated".into())), Some(&true));
 
+    for (capture_fps, expected_ms) in [(10, 24.2), (60, 14.3)] {
+        let full = PanasonicExifData {
+            model: exif.model.clone(), record_frame_rate: Some(capture_fps), crop_mode: Some(1),
+            ..Default::default()
+        };
+        let mut map = GroupedTagMap::new();
+        silent.process_map(&mut map, &options, Some(&video), &full);
+        assert_eq!(silent.frame_readout_time(), Some(expected_ms));
+        assert_eq!(GetWithType::<bool>::get_t(&map[&GroupId::Imager], TagId::Custom("readout_estimated".into())), Some(&true));
+    }
+
     let mut s9 = Panasonic { readout_pipeline: readout::Pipeline::CameraVideo, normal_recording_rate: Some(29.97), ..Default::default() };
     let open_gate = VideoMetadata { width: 5952, height: 3968, fps: 30000.0 / 1001.0, ..video };
     let full = PanasonicExifData { model: Some("S9".into()), crop_mode: Some(1), ..Default::default() };
