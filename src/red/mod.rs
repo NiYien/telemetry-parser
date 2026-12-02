@@ -16,6 +16,9 @@ pub struct RedR3d {
     frame_readout_time: Option<f64>,
     all_parts: Vec<String>,
     cooke_error_logged: bool,
+    // Clip-scoped cache so per-frame `parse_meta` never re-reads or re-parses
+    // camera_db JSON files from disk thousands of times on long clips.
+    cached_camera_db: Option<(String, Option<Arc<crate::camera_db::CameraDatabase>>)>,
 }
 
 /// The atoms of a part of a clip its data is read from, in the part's order
@@ -129,6 +132,17 @@ impl RedR3d {
         v
     }
 
+    fn camera_db(&mut self, db_path: &str) -> Option<Arc<crate::camera_db::CameraDatabase>> {
+        if let Some((ref cached_path, ref db)) = self.cached_camera_db {
+            if cached_path == db_path {
+                return db.clone();
+            }
+        }
+        let loaded = crate::camera_db::CameraDatabase::load_cached(db_path).ok();
+        self.cached_camera_db = Some((db_path.to_owned(), loaded.clone()));
+        loaded
+    }
+
     pub fn detect<P: AsRef<std::path::Path>>(buffer: &[u8], filepath: P, options: &crate::InputOptions) -> Option<Self> {
         let path = filepath.as_ref().to_str().unwrap_or_default().to_owned();
 
@@ -136,28 +150,21 @@ impl RedR3d {
         if ext != "r3d" && !options.dont_look_for_sidecar_files {
             if let Some(p) = filesystem::file_with_extension(&path, "R3D") {
                 return Some(Self {
-                    model: None,
-                    record_framerate: None,
-                    frame_readout_time: None,
-                    cooke_error_logged: false,
-                    all_parts: Self::detect_all_parts(&p).unwrap_or_default()
+                    all_parts: Self::detect_all_parts(&p).unwrap_or_default(),
+                    ..Default::default()
                 })
             }
             if let Some(p) = filesystem::file_with_extension(&path, "") {
                 let all_parts = Self::detect_all_parts(&p).unwrap_or_default();
                 if all_parts.is_empty() { return None; }
-                return Some(Self { model: None, record_framerate: None, frame_readout_time: None,
-                    cooke_error_logged: false, all_parts });
+                return Some(Self { all_parts, ..Default::default() });
             }
             return None;
         }
         if buffer.len() > 8 && &buffer[4..8] == b"RED2" {
             Some(Self {
-                model: None,
-                record_framerate: None,
-                frame_readout_time: None,
-                    cooke_error_logged: false,
-                all_parts: Self::detect_all_parts(&path).unwrap_or_default()
+                all_parts: Self::detect_all_parts(&path).unwrap_or_default(),
+                ..Default::default()
             })
         } else {
             None
@@ -879,8 +886,8 @@ impl RedR3d {
 
             // Try camera_db for model lookup and pixel_pitch fallback
             if let Some(raw_model) = self.model.clone() {
-                if let Some(db_path) = &options.camera_db_path {
-                    if let Ok(db) = crate::camera_db::CameraDatabase::load(db_path) {
+                if let Some(db_path) = options.camera_db_path.as_deref() {
+                    if let Some(db) = self.camera_db(db_path) {
                         if let Some((model_name, model_data)) = db.process_model("RED", &raw_model, map, &options) {
                             self.model = Some(model_name.to_string());
 
@@ -1201,3 +1208,38 @@ impl RedR3d {
 
 #[cfg(test)]
 mod bugfix_tests;
+
+#[cfg(test)]
+mod camera_db_cache_tests {
+    use super::*;
+
+    #[test]
+    fn red_reuses_clip_scoped_camera_db_without_reloading_disk() {
+        let unique = format!(
+            "tp-red-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("red.json"),
+            r#"{"models":{"WEAPON DRAGON 6K":{"sw":30.7}}}"#,
+        )
+        .unwrap();
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mut red = RedR3d::default();
+        let first = red.camera_db(&dir_str).expect("first load should succeed");
+        assert!(first.has_brand("RED"));
+
+        // Remove directory after initial clip load: subsequent per-frame lookups
+        // on the same RedR3d instance must reuse the cached Arc without disk I/O.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let second = red.camera_db(&dir_str).expect("second lookup should hit clip cache");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+}

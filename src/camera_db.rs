@@ -6,7 +6,9 @@
 //! crop rule evaluation, and readout time lookup with brand-specific adjustments.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 
 use crate::util;
 use crate::tags_impl::*;
@@ -110,7 +112,69 @@ pub enum ScaleExpr {
 // Loading
 // ---------------------------------------------------------------------------
 
+type CameraDbFingerprint = Vec<(String, u64, Option<SystemTime>)>;
+
+struct CachedCameraDb {
+    fingerprint: CameraDbFingerprint,
+    db: Arc<CameraDatabase>,
+}
+
+static CAMERA_DB_CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedCameraDb>>> = OnceLock::new();
+
+fn camera_db_dir_fingerprint(dir: &Path) -> std::io::Result<CameraDbFingerprint> {
+    let mut fp = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata()?;
+        fp.push((name, meta.len(), meta.modified().ok()));
+    }
+    fp.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(fp)
+}
+
 impl CameraDatabase {
+    /// Load all .json files from the given directory, reusing a process-wide
+    /// cached instance while the directory's .json filenames, sizes, and
+    /// modification times remain unchanged.
+    pub fn load_cached(dir_path: &str) -> std::io::Result<Arc<Self>> {
+        let dir = Path::new(dir_path);
+        if !dir.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Camera database directory not found: {}", dir_path),
+            ));
+        }
+
+        let fingerprint = camera_db_dir_fingerprint(dir)?;
+        let cache = CAMERA_DB_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let key = dir.to_path_buf();
+
+        if let Ok(guard) = cache.read() {
+            if let Some(entry) = guard.get(&key) {
+                if entry.fingerprint == fingerprint {
+                    return Ok(Arc::clone(&entry.db));
+                }
+            }
+        }
+
+        let db = Arc::new(Self::load(dir_path)?);
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(
+                key,
+                CachedCameraDb {
+                    fingerprint,
+                    db: Arc::clone(&db),
+                },
+            );
+        }
+        Ok(db)
+    }
+
     /// Load all .json files from the given directory.
     /// Each file's stem (uppercased) becomes the brand key.
     pub fn load(dir_path: &str) -> std::io::Result<Self> {
@@ -1268,5 +1332,45 @@ mod tests {
         let additional = vec!["OpenGate:5952:3968:29.7".to_string()];
         assert_eq!(find_additional_res_match(&additional, "OpenGate:", 5952, 3968), Some(29.7));
         assert_eq!(find_additional_res_match(&additional, "OpenGate:", 3840, 2160), None);
+    }
+
+    #[test]
+    fn test_load_cached_reuses_arc_and_refreshes_on_change() {
+        let unique = format!(
+            "tp-camera-db-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let red_path = dir.join("red.json");
+        std::fs::write(&red_path, r#"{"models":{"DRAGON":{"sw":30.7}}}"#).unwrap();
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        let a = CameraDatabase::load_cached(&dir_str).unwrap();
+        let b = CameraDatabase::load_cached(&dir_str).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.find_model("RED", "DRAGON").unwrap().1.sw, 30.7);
+
+        // Changing file contents (and byte length) must invalidate the cached entry.
+        std::fs::write(
+            &red_path,
+            r#"{"models":{"DRAGON":{"sw":30.7},"V-RAPTOR":{"sw":40.96}}}"#,
+        )
+        .unwrap();
+        let c = CameraDatabase::load_cached(&dir_str).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(c.find_model("RED", "V-RAPTOR").unwrap().1.sw, 40.96);
+
+        let missing = dir.join("missing-subdir").to_string_lossy().into_owned();
+        assert_eq!(
+            CameraDatabase::load_cached(&missing).err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
