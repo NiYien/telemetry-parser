@@ -3,7 +3,7 @@
 
 mod sony;
 mod gopro;
-mod gyroflow;
+pub mod gyroflow;
 mod insta360;
 mod blackbox;
 mod runcam;
@@ -100,10 +100,62 @@ macro_rules! impl_formats {
             pub samples: Option<Vec<SampleInfo>>
         }
         impl Input {
+            fn try_priority_jsonl_sidecar<F: Fn(f64)>(path: &str, progress_cb: &F, cancel_flag: &Arc<AtomicBool>, options: &InputOptions) -> Option<Input> {
+                let mut tried_paths: Vec<String> = Vec::new();
+                for try_ext in ["jsonl", "JSONL"] {
+                    let Some(gyro_path) = filesystem::file_with_extension(path, try_ext) else { continue; };
+                    let already_tried = tried_paths.iter().any(|p| {
+                        if cfg!(any(target_os = "windows", target_os = "macos")) {
+                            p.eq_ignore_ascii_case(&gyro_path)
+                        } else {
+                            p == &gyro_path
+                        }
+                    });
+                    if already_tried {
+                        continue;
+                    }
+                    tried_paths.push(gyro_path.clone());
+
+                    let Ok(mut f) = filesystem::open_file(&gyro_path) else { continue; };
+                    let Ok(probe) = util::read_beginning_and_end(&mut f.file, f.size, 4 * 1024 * 1024) else { continue; };
+                    let Some(mut proto) = gyroflow::GyroflowProtobuf::detect(&probe, &gyro_path, options) else { continue; };
+                    if f.file.seek(SeekFrom::Start(0)).is_err() {
+                        continue;
+                    }
+                    match proto.parse(&mut f.file, f.size, progress_cb, cancel_flag.clone(), options.clone()) {
+                        Ok(samples) if !samples.is_empty() => {
+                            log::info!("Using priority GyroflowProtobuf sidecar: {}", gyro_path);
+                            return Some(Input {
+                                samples: Some(samples),
+                                inner: SupportedFormats::GyroflowProtobuf(proto),
+                            });
+                        }
+                        Ok(_) => {
+                            log::warn!("Priority JSONL sidecar {:?} contained no GyroflowProtobuf frames; falling back to container telemetry", gyro_path);
+                        }
+                        Err(e) => {
+                            log::warn!("Failed to parse priority JSONL sidecar {:?}: {}; falling back to container telemetry", gyro_path, e);
+                        }
+                    }
+                }
+                None
+            }
             pub fn from_stream<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: usize, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>) -> Result<Input> {
                 Self::from_stream_with_options(stream, size, filepath, progress_cb, cancel_flag, InputOptions::default())
             }
             pub fn from_stream_with_options<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: usize, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: InputOptions) -> Result<Input> {
+                let ext = Some(filesystem::get_extension(filepath.as_ref().to_str().unwrap_or_default()).to_ascii_lowercase()).filter(|x| !x.is_empty());
+                // When a same-name valid GyroflowProtobuf .jsonl sidecar exists next to a video,
+                // prefer it automatically over container-embedded camera telemetry.
+                if !options.dont_look_for_sidecar_files {
+                    if let Some(path) = filepath.as_ref().to_str() {
+                        if matches!(ext.as_deref(), Some("mp4" | "mov" | "mkv" | "mxf" | "crm" | "braw" | "r3d" | "nev" | "mts" | "m2ts" | "insv" | "360" | "webm")) {
+                            if let Some(input) = Self::try_priority_jsonl_sidecar(path, &progress_cb, &cancel_flag, &options) {
+                                return Ok(input);
+                            }
+                        }
+                    }
+                }
                 let read_mb = if size as u64 > 100u64*1024*1024*1024 { // If file is greater than 100 GB, read 500 MB header/footer
                     500
                 } else if size as u64 > 60u64*1024*1024*1024 { // If file is greater than 60 GB, read 100 MB header/footer
@@ -119,7 +171,6 @@ macro_rules! impl_formats {
                 if buf.is_empty() {
                     return Err(Error::new(ErrorKind::Other, "File is empty or there was an error trying to load it."));
                 }
-                let ext = Some(filesystem::get_extension(filepath.as_ref().to_str().unwrap_or_default()).to_ascii_lowercase()).filter(|x| !x.is_empty());
                 // A parser whose `detect` claimed the file but whose `parse` then failed
                 // must not consume it. `detect` is a cheap heuristic over raw bytes, so a
                 // false positive there would otherwise hide the file from the parser that
@@ -164,7 +215,10 @@ macro_rules! impl_formats {
                 if !options.dont_look_for_sidecar_files {
                     if let Some(path) = filepath.as_ref().to_str() {
                         if ext.as_deref() == Some("mp4") || ext.as_deref() == Some("mov") || ext.as_deref() == Some("mkv") {
-                            for try_ext in ["gcsv", "bbl", "bfl", "csv", "GCSV", "BBL", "BFL", "CSV"] {
+                            // jsonl first: it carries the full per-frame protobuf telemetry
+                            // (lens profile, timing, IBIS/OIS), so when a clip has both it is
+                            // the one the user meant.
+                            for try_ext in ["jsonl", "gcsv", "bbl", "bfl", "csv", "JSONL", "GCSV", "BBL", "BFL", "CSV"] {
                                 if let Some(gyro_path) = filesystem::file_with_extension(path, try_ext) {
                                     if let Ok(mut f) = filesystem::open_file(&gyro_path) {
                                         return Self::from_stream(&mut f.file, f.size, &gyro_path, progress_cb, cancel_flag);
@@ -180,6 +234,11 @@ macro_rules! impl_formats {
                     }
                 }
                 return Err(Error::new(ErrorKind::Other, "Unsupported file format"));
+            }
+            pub fn parser_name(&self) -> &'static str {
+                match &self.inner {
+                    $(SupportedFormats::$name(_) => stringify!($name),)*
+                }
             }
             pub fn camera_type(&self) -> String {
                 match &self.inner {
@@ -211,6 +270,7 @@ macro_rules! impl_formats {
 }
 
 impl_formats! {
+    GyroflowProtobuf => gyroflow::GyroflowProtobuf,
     GoPro     => gopro::GoPro,
     Sony      => sony::Sony,
     Canon     => canon::Canon,
@@ -224,7 +284,6 @@ impl_formats! {
     Xtra      => xtra::Xtra,
     Insta360  => insta360::Insta360,
     GyroflowGcsv     => gyroflow::GyroflowGcsv,
-    GyroflowProtobuf => gyroflow::GyroflowProtobuf,
     BlackBox  => blackbox::BlackBox,
     Phone => phone::Phone,
     BlackmagicBraw => blackmagic::BlackmagicBraw,

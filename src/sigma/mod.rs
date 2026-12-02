@@ -96,6 +96,10 @@ impl Sigma {
         // DNG is TIFF, not ISOBMFF: there is no box structure to anchor against,
         // and `parse` routes it to parse_dng which never looks for a SIGM atom.
         // That path therefore keeps the original predicate unchanged.
+        // Yield DNGs carrying Gyroflow Protobuf / FSG2 blocks to GyroflowProtobuf.
+        if is_tiff_header(buffer) && crate::gyroflow::cdng::detect(buffer) {
+            return None;
+        }
         let claimed = if is_tiff_header(buffer) {
             memmem::find(buffer, b"SIGM").is_some() || memmem::find(buffer, b"SIGMA").is_some()
         } else {
@@ -694,5 +698,33 @@ mod tests {
         buffer[..4].copy_from_slice(b"II\x2a\x00");
         buffer[100..105].copy_from_slice(b"SIGMA");
         assert!(claims(&buffer));
+    }
+
+    #[test]
+    fn dng_with_fsg2_block_yields_to_gyroflow_protobuf() {
+        let mut buffer = vec![0u8; 4096];
+        buffer[..4].copy_from_slice(b"II\x2a\x00");
+        buffer[100..105].copy_from_slice(b"SIGMA");
+        let payload = b"test";
+        let mut block = Vec::new();
+        block.extend_from_slice(b"FSG2");
+        block.extend_from_slice(&[1, 1, 0, 0]);
+        block.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        block.extend_from_slice(payload);
+        // Append valid zlib CRC32 as required by cdng::detect
+        let crc: u32 = {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in &block {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        block.extend_from_slice(&crc.to_le_bytes());
+        buffer[512..512 + block.len()].copy_from_slice(&block);
+
+        assert!(Sigma::detect(&buffer, "A001_000001.DNG", &crate::InputOptions::default()).is_none());
     }
 }
