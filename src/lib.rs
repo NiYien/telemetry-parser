@@ -4,6 +4,7 @@
 mod sony;
 mod gopro;
 pub mod gyroflow;
+pub mod niyien;
 mod insta360;
 mod blackbox;
 mod runcam;
@@ -271,6 +272,7 @@ macro_rules! impl_formats {
 
 impl_formats! {
     GyroflowProtobuf => gyroflow::GyroflowProtobuf,
+    NiYienTelemetry  => niyien::NiYienTelemetry,
     GoPro     => gopro::GoPro,
     Sony      => sony::Sony,
     Canon     => canon::Canon,

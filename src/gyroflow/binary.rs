@@ -490,7 +490,15 @@ impl GyroflowProtobuf {
         Ok(samples)
     }
 
-    fn parse_mp4_track_type<T: Read + Seek, F: Fn(f64)>(
+    pub(crate) fn new_with_vendor(vendor: &str) -> Self {
+        Self {
+            vendor: vendor.into(),
+            imu_orientation: "XYZ".into(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn parse_mp4_track_with_decoder<T: Read + Seek, F: Fn(f64), D>(
         &mut self,
         stream: &mut T,
         size: usize,
@@ -499,7 +507,11 @@ impl GyroflowProtobuf {
         progress_cb: &F,
         cancel_flag: Arc<AtomicBool>,
         options: &crate::InputOptions,
-    ) -> Result<mp4parse::MediaContext> {
+        mut decode_sample: D,
+    ) -> Result<mp4parse::MediaContext>
+    where
+        D: FnMut(&mut Self, &SampleInfo, &[u8], Option<usize>) -> Option<gyroflow_proto::Main>,
+    {
         // A message that carries only the header has no frame to hang its tags on, so they ride along on the next
         // frame instead, as in the JSONL stream (and where gyroflow_proto_inject puts the header)
         let mut pending: Option<(SampleInfo, GroupedTagMap)> = None;
@@ -517,51 +529,16 @@ impl GyroflowProtobuf {
                 if info.track_index != track {
                     return;
                 }
-            } else if memmem::find(data, b"GyroflowProtobuf").is_none() {
-                // Skip unrelated metadata tracks (e.g. Canon CNDM, Sony RTMD, timecode)
-                // until a track yields valid GyroflowProtobuf packets.
-                return;
             }
+
+            let Some(parsed) = decode_sample(self, &info, data, proto_track) else {
+                return;
+            };
+            proto_track.get_or_insert(info.track_index);
 
             if size > 0 {
                 progress_cb(file_position as f64 / size as f64);
             }
-            if proto_track.is_some() && memmem::find(data, b"GyroflowProtobuf").is_none() {
-                log::warn!("Unexpected data: {}", pretty_hex::pretty_hex(&data));
-            }
-
-            let parsed = if self.use_legacy_schema {
-                match gyroflow_proto_old::Main::decode(data) {
-                    Ok(old) => old.into(),
-                    Err(e) => {
-                        if proto_track.is_some() {
-                            log::error!("Failed to parse legacy protobuf: {e:?}");
-                            log::error!("Data: {}", pretty_hex::pretty_hex(&data));
-                        }
-                        return;
-                    }
-                }
-            } else {
-                match gyroflow_proto::Main::decode(data) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        match gyroflow_proto_old::Main::decode(data) {
-                            Ok(old) => {
-                                self.use_legacy_schema = true;
-                                old.into()
-                            }
-                            Err(_) => {
-                                if proto_track.is_some() {
-                                    log::error!("Failed to parse protobuf: {e:?}");
-                                    log::error!("Data: {}", pretty_hex::pretty_hex(&data));
-                                }
-                                return;
-                            }
-                        }
-                    }
-                }
-            };
-            proto_track.get_or_insert(info.track_index);
 
             let mut tag_map = pending.take().map(|(_, tags)| tags).unwrap_or_default();
 
@@ -615,6 +592,60 @@ impl GyroflowProtobuf {
         }
 
         Ok(ctx)
+    }
+
+    fn parse_mp4_track_type<T: Read + Seek, F: Fn(f64)>(
+        &mut self,
+        stream: &mut T,
+        size: usize,
+        track_type: mp4parse::TrackType,
+        samples: &mut Vec<SampleInfo>,
+        progress_cb: &F,
+        cancel_flag: Arc<AtomicBool>,
+        options: &crate::InputOptions,
+    ) -> Result<mp4parse::MediaContext> {
+        self.parse_mp4_track_with_decoder(stream, size, track_type, samples, progress_cb, cancel_flag, options, |this, _info, data, proto_track| {
+            if proto_track.is_none() && memmem::find(data, b"GyroflowProtobuf").is_none() {
+                // Skip unrelated metadata tracks (e.g. Canon CNDM, Sony RTMD, timecode)
+                // until a track yields valid GyroflowProtobuf packets.
+                return None;
+            }
+            if proto_track.is_some() && memmem::find(data, b"GyroflowProtobuf").is_none() {
+                log::warn!("Unexpected data: {}", pretty_hex::pretty_hex(&data));
+            }
+
+            if this.use_legacy_schema {
+                match gyroflow_proto_old::Main::decode(data) {
+                    Ok(old) => Some(old.into()),
+                    Err(e) => {
+                        if proto_track.is_some() {
+                            log::error!("Failed to parse legacy protobuf: {e:?}");
+                            log::error!("Data: {}", pretty_hex::pretty_hex(&data));
+                        }
+                        None
+                    }
+                }
+            } else {
+                match gyroflow_proto::Main::decode(data) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        match gyroflow_proto_old::Main::decode(data) {
+                            Ok(old) => {
+                                this.use_legacy_schema = true;
+                                Some(old.into())
+                            }
+                            Err(_) => {
+                                if proto_track.is_some() {
+                                    log::error!("Failed to parse protobuf: {e:?}");
+                                    log::error!("Data: {}", pretty_hex::pretty_hex(&data));
+                                }
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        })
     }
 
     /// The sample of a frame's message in an MP4, numbered by the frame it describes: by its presentation time over
