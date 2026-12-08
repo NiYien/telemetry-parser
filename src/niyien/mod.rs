@@ -178,6 +178,16 @@ pub struct NyFrame {
     pub ois: Vec<NyOis>,
     #[prost(message, repeated, tag = "47")]
     pub ibis: Vec<NyIbis>,
+    #[prost(uint32, optional, tag = "48")]
+    pub estab_flags: Option<u32>,
+    #[prost(uint32, optional, tag = "49")]
+    pub estab_in_w: Option<u32>,
+    #[prost(uint32, optional, tag = "50")]
+    pub estab_in_h: Option<u32>,
+    #[prost(uint32, optional, tag = "51")]
+    pub estab_out_w: Option<u32>,
+    #[prost(uint32, optional, tag = "52")]
+    pub estab_out_h: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -190,6 +200,8 @@ pub struct NyLens {
     pub f_number: Option<f32>,
     #[prost(bytes = "vec", optional, tag = "8")]
     pub no_distortion: Option<Vec<u8>>,
+    #[prost(uint32, repeated, tag = "9")]
+    pub ldc_lut_q13: Vec<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -354,6 +366,65 @@ pub fn decode_nyg1_frame_packet(sample: &[u8], nykh: &NykhHeader) -> Result<(u32
     Ok((frame_index, msg))
 }
 
+/// Merges additive `'nyg1'` frame diagnostics (`NyLens.ldc_lut_q13` and `NyFrame.estab_*`)
+/// into the camera's `additional_data` JSON object when present.
+/// Leaves `additional_data` byte-identical when all additive fields are absent/empty.
+fn merge_nyg1_frame_diagnostics(additional_data: Option<String>, frame: Option<&NyFrame>) -> Option<String> {
+    let Some(frame) = frame else {
+        return additional_data;
+    };
+    let ldc_lut = frame
+        .lens
+        .iter()
+        .find(|l| !l.ldc_lut_q13.is_empty())
+        .map(|l| l.ldc_lut_q13.as_slice());
+    let has_estab = frame.estab_flags.is_some()
+        || frame.estab_in_w.is_some()
+        || frame.estab_in_h.is_some()
+        || frame.estab_out_w.is_some()
+        || frame.estab_out_h.is_some();
+
+    if ldc_lut.is_none() && !has_estab {
+        return additional_data;
+    }
+
+    let mut obj = match additional_data.as_deref().map(str::trim) {
+        None | Some("") => serde_json::Map::new(),
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => return additional_data,
+        },
+    };
+
+    if let Some(lut) = ldc_lut {
+        obj.insert(
+            "nyg1_ldc_lut_q13".to_string(),
+            serde_json::Value::Array(lut.iter().map(|&v| serde_json::Value::from(v)).collect()),
+        );
+    }
+    if has_estab {
+        let mut estab = serde_json::Map::new();
+        if let Some(flags) = frame.estab_flags {
+            estab.insert("flags".to_string(), serde_json::Value::from(flags));
+        }
+        if let Some(w) = frame.estab_in_w {
+            estab.insert("in_w".to_string(), serde_json::Value::from(w));
+        }
+        if let Some(h) = frame.estab_in_h {
+            estab.insert("in_h".to_string(), serde_json::Value::from(h));
+        }
+        if let Some(w) = frame.estab_out_w {
+            estab.insert("out_w".to_string(), serde_json::Value::from(w));
+        }
+        if let Some(h) = frame.estab_out_h {
+            estab.insert("out_h".to_string(), serde_json::Value::from(h));
+        }
+        obj.insert("nyg1_estab".to_string(), serde_json::Value::Object(estab));
+    }
+
+    serde_json::to_string(&serde_json::Value::Object(obj)).ok().or(additional_data)
+}
+
 fn ny_main_into_proto(ny: NyMain, nykh: &NykhHeader) -> gyroflow_proto::Main {
     let header = ny.header.map(|h| gyroflow_proto::Header {
         camera: h.camera.map(|c| gyroflow_proto::header::CameraMetadata {
@@ -368,7 +439,7 @@ fn ny_main_into_proto(ny: NyMain, nykh: &NykhHeader) -> gyroflow_proto::Main {
             sensor_pixel_height: c.sensor_pixel_height,
             crop_factor: c.crop_factor,
             imu_orientation: c.imu_orientation,
-            additional_data: c.additional_data,
+            additional_data: merge_nyg1_frame_diagnostics(c.additional_data, ny.frame.as_ref()),
             ..Default::default()
         }),
         clip: h.clip.map(|c| gyroflow_proto::header::ClipMetadata {
@@ -938,6 +1009,7 @@ mod tests {
                 focal_length_mm: Some(24.0),
                 f_number: Some(4.0),
                 no_distortion: Some(Vec::new()),
+                ldc_lut_q13: Vec::new(),
             }],
             imu: vec![
                 NyImu {
@@ -970,6 +1042,11 @@ mod tests {
                 shift_y_nm: -90_000.0,
                 roll_angle_degrees: 0.35,
             }],
+            estab_flags: None,
+            estab_in_w: None,
+            estab_in_h: None,
+            estab_out_w: None,
+            estab_out_h: None,
         };
 
         vec![
@@ -1385,6 +1462,315 @@ mod tests {
     }
 
     #[test]
+    fn golden_camera_encoded_nyg1_lut_estab_mp4_roundtrip() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nyg1_dcs5_lut_estab.mp4");
+        let bytes = std::fs::read(&fixture).expect("read golden nyg1_dcs5_lut_estab.mp4");
+        assert_eq!(bytes.len(), 56_997);
+
+        // Upstream GyroflowProtobuf must never recognize camera-encoded nyg1 MP4s.
+        assert!(memmem::find(&bytes, b"GyroflowProtobuf").is_none());
+        assert!(memmem::find(&bytes, b"GyroflowTelemetry").is_none());
+        assert!(memmem::find(&bytes, b"gyrf").is_none());
+        assert!(
+            GyroflowProtobuf::detect(&bytes, &fixture, &crate::InputOptions::default()).is_none(),
+            "Upstream GyroflowProtobuf must not detect nyg1_dcs5_lut_estab.mp4"
+        );
+
+        // Verify per-frame additive wire fields across all 85 camera-encoded packets:
+        // frames 0..16: 20mm barrel (lut_17[8] == 7676, estab_flags == 3)
+        // frames 16..85: 60mm pincushion (lut_17[8] == 8268, estab_flags == 1)
+        let size = bytes.len();
+        let mut raw_cursor = Cursor::new(bytes.as_slice());
+        let tracks = find_nyg1_tracks_in_stream(&mut raw_cursor, size).unwrap();
+        assert_eq!(tracks.len(), 1);
+        let nykh = tracks[0].1;
+
+        let mut decoded_frames = Vec::new();
+        util::get_track_samples(
+            &mut raw_cursor,
+            size,
+            mp4parse::TrackType::Metadata,
+            false,
+            None,
+            |_info, data, _off, _vmd| {
+                if data.starts_with(NYG1_PACKET_MAGIC) {
+                    let (fidx, ny) = decode_nyg1_frame_packet(data, &nykh)
+                        .expect("camera-encoded NYG1 packet must decode with valid CRC32");
+                    decoded_frames.push((fidx, ny));
+                }
+            },
+            Arc::new(AtomicBool::new(false)),
+        ).unwrap();
+        assert_eq!(decoded_frames.len(), 85);
+
+        let expected_20mm_lut: Vec<u32> = vec![
+            7484, 7490, 7501, 7517, 7539, 7566, 7598, 7635, 7676,
+            7722, 7773, 7828, 7888, 7953, 8022, 8096, 8175,
+        ];
+        for (idx, (fidx, ny)) in decoded_frames.iter().enumerate() {
+            assert_eq!(*fidx, idx as u32);
+            let fr = ny.frame.as_ref().expect("NyFrame");
+            assert_eq!(fr.lens.len(), 1);
+            let lens = &fr.lens[0];
+            assert_eq!(lens.ldc_lut_q13.len(), 17, "expected 17 Q13 LDC LUT entries at frame {idx}");
+            assert_eq!(fr.estab_in_w, Some(6000));
+            assert_eq!(fr.estab_in_h, Some(3368));
+            assert_eq!(fr.estab_out_w, Some(5456));
+            assert_eq!(fr.estab_out_h, Some(3068));
+
+            let focal_mm = lens.focal_length_mm.expect("focal_length_mm");
+            let fx = lens.camera_intrinsic_matrix[0];
+            if idx < 16 {
+                assert_eq!(lens.ldc_lut_q13, expected_20mm_lut, "unexpected 20mm LUT at frame {idx}");
+                assert_eq!(lens.ldc_lut_q13[8], 7676);
+                assert_eq!(fr.estab_flags, Some(3));
+                assert!((focal_mm - 21.443).abs() < 0.01, "unexpected 20mm effective focal {focal_mm}");
+                assert!((fx - 1156.56).abs() < 0.2, "unexpected 20mm fx {fx}");
+            } else {
+                assert_eq!(lens.ldc_lut_q13[8], 8268, "unexpected 60mm lut[8] at frame {idx}");
+                assert_eq!(fr.estab_flags, Some(1));
+                assert!(focal_mm > 50.0 && focal_mm < 65.0, "unexpected 60mm effective focal {focal_mm}");
+                assert!(fx > 2800.0 && fx < 3600.0, "unexpected 60mm fx {fx}");
+            }
+        }
+
+        // Verify full Input::from_stream parse exposes compact diagnostics and dynamic per-frame lens tags.
+        let mut cursor = Cursor::new(bytes);
+        let input = crate::Input::from_stream(&mut cursor, size, &fixture, |_| (), Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(input.parser_name(), "NiYienTelemetry");
+        assert_eq!(input.camera_type(), "Panasonic");
+        assert_eq!(input.camera_model().map(|s| s.as_str()), Some("DC-S5"));
+        assert!(input.has_accurate_timestamps());
+
+        let samples = input.samples.as_ref().unwrap();
+        assert_eq!(samples.len(), 85);
+
+        let tags0 = samples[0].tag_map.as_ref().unwrap();
+        let meta0 = (tags0[&GroupId::Default].get_t(TagId::Metadata) as Option<&serde_json::Value>)
+            .expect("additional_data JSON metadata");
+        assert_eq!(meta0["source"].as_str(), Some("CamCore nyg1 v1.0"));
+        let lut0: Vec<u32> = meta0["nyg1_ldc_lut_q13"]
+            .as_array()
+            .expect("nyg1_ldc_lut_q13")
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(lut0, expected_20mm_lut);
+        assert_eq!(
+            meta0["nyg1_estab"],
+            serde_json::json!({ "flags": 3, "in_w": 6000, "in_h": 3368, "out_w": 5456, "out_h": 3068 })
+        );
+
+        let lens0 = &tags0[&GroupId::Lens];
+        let fl0 = *(lens0.get_t(TagId::FocalLength) as Option<&f32>).unwrap();
+        let px0 = *(lens0.get_t(TagId::PixelFocalLength) as Option<&(f32, f32)>).unwrap();
+        assert!((fl0 - 21.443).abs() < 0.01);
+        assert!((px0.0 - 1156.56).abs() < 0.2);
+
+        let lens16 = &samples[16].tag_map.as_ref().unwrap()[&GroupId::Lens];
+        let fl16 = *(lens16.get_t(TagId::FocalLength) as Option<&f32>).unwrap();
+        let px16 = *(lens16.get_t(TagId::PixelFocalLength) as Option<&(f32, f32)>).unwrap();
+        assert!(fl16 > 50.0 && fl16 < 65.0);
+        assert!(px16.0 > 2800.0 && px16.0 < 3600.0);
+    }
+
+    fn encode_pb_varint(out: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn nyg1_additive_ldc_lut_and_estab_fields_roundtrip() {
+        let nykh = NykhHeader {
+            version: 1,
+            flags: 0x000F,
+            imu_sample_rate_hz: 500,
+            reserved: 0,
+            clip_nonce: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        };
+        let expected_lut: Vec<u32> = vec![
+            8192, 8110, 8041, 7982, 7928, 7879, 7833, 7791, 7752,
+            7714, 7676, 7640, 7604, 7569, 7535, 7500, 7465,
+        ];
+
+        let mut msgs = sample_ny_messages();
+        for msg in &mut msgs {
+            let frame = msg.frame.as_mut().unwrap();
+            frame.lens[0].ldc_lut_q13 = expected_lut.clone();
+            frame.estab_flags = Some(0b101);
+            frame.estab_in_w = Some(6000);
+            frame.estab_in_h = Some(3368);
+            frame.estab_out_w = Some(5456);
+            frame.estab_out_h = Some(3064);
+        }
+
+        // Verify exact protobuf wire tags match the locked camera encoder contract:
+        // NyLens tag 9 (packed varint: key 0x4A) and NyFrame tags 48..=52 (varint: keys 0x180..=0x1A0).
+        let mut raw_lens_packed = Vec::new();
+        let mut packed_lut = Vec::new();
+        for &v in &expected_lut {
+            encode_pb_varint(&mut packed_lut, v as u64);
+        }
+        encode_pb_varint(&mut raw_lens_packed, (9 << 3) | 2);
+        encode_pb_varint(&mut raw_lens_packed, packed_lut.len() as u64);
+        raw_lens_packed.extend_from_slice(&packed_lut);
+        let decoded_packed = NyLens::decode(raw_lens_packed.as_slice()).unwrap();
+        assert_eq!(decoded_packed.ldc_lut_q13, expected_lut);
+
+        // Also confirm unpacked repeated varint wire encoding (key 0x48) decodes identically.
+        let mut raw_lens_unpacked = Vec::new();
+        for &v in &expected_lut {
+            encode_pb_varint(&mut raw_lens_unpacked, (9 << 3) | 0);
+            encode_pb_varint(&mut raw_lens_unpacked, v as u64);
+        }
+        let decoded_unpacked = NyLens::decode(raw_lens_unpacked.as_slice()).unwrap();
+        assert_eq!(decoded_unpacked.ldc_lut_q13, expected_lut);
+
+        // Verify raw wire tags 48..=52 on NyFrame decode directly to estab_* fields.
+        let mut raw_frame = Vec::new();
+        for (tag, val) in [(48u64, 5u64), (49, 6000), (50, 3368), (51, 5456), (52, 3064)] {
+            encode_pb_varint(&mut raw_frame, (tag << 3) | 0);
+            encode_pb_varint(&mut raw_frame, val);
+        }
+        let decoded_frame = NyFrame::decode(raw_frame.as_slice()).unwrap();
+        assert_eq!(decoded_frame.estab_flags, Some(5));
+        assert_eq!(decoded_frame.estab_in_w, Some(6000));
+        assert_eq!(decoded_frame.estab_in_h, Some(3368));
+        assert_eq!(decoded_frame.estab_out_w, Some(5456));
+        assert_eq!(decoded_frame.estab_out_h, Some(3064));
+
+        // Packet-level envelope roundtrip preserves all additive fields verbatim.
+        let packets: Vec<Vec<u8>> = msgs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| encode_nyg1_envelope(&nykh, i as u32, m))
+            .collect();
+        let (idx0, decoded0) = decode_nyg1_frame_packet(&packets[0], &nykh).unwrap();
+        assert_eq!(idx0, 0);
+        let f0 = decoded0.frame.as_ref().unwrap();
+        assert_eq!(f0.lens[0].ldc_lut_q13, expected_lut);
+        assert_eq!(f0.estab_flags, Some(5));
+        assert_eq!(f0.estab_in_w, Some(6000));
+        assert_eq!(f0.estab_in_h, Some(3368));
+        assert_eq!(f0.estab_out_w, Some(5456));
+        assert_eq!(f0.estab_out_h, Some(3064));
+
+        // Full MP4 roundtrip via Input::from_stream exposes compact diagnostics in Metadata
+        // without disrupting CameraIdentifier, Lens, Gyroscope, IBIS, or OIS tags.
+        let mp4 = build_test_mp4(
+            b"pana",
+            &[(b"meta", b"NiYienTelemetry\0", TestTrackKind::Nyg1(&nykh), packets)],
+            b"",
+        );
+        assert!(GyroflowProtobuf::detect(&mp4, "P1004900.MP4", &crate::InputOptions::default()).is_none());
+
+        let size = mp4.len();
+        let mut cursor = Cursor::new(mp4);
+        let input = crate::Input::from_stream(&mut cursor, size, "P1004900.MP4", |_| (), Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(input.parser_name(), "NiYienTelemetry");
+        assert_eq!(input.camera_type(), "Panasonic");
+        assert_eq!(input.camera_model().map(|s| s.as_str()), Some("DC-S5"));
+
+        let samples = input.samples.as_ref().unwrap();
+        assert_eq!(samples.len(), 2);
+        let tags0 = samples[0].tag_map.as_ref().unwrap();
+
+        let meta0 = (tags0[&GroupId::Default].get_t(TagId::Metadata) as Option<&serde_json::Value>)
+            .expect("additional_data JSON metadata");
+        assert_eq!(meta0["source"].as_str(), Some("CamCore nyg1 v1.0 VCL"));
+        let got_lut: Vec<u32> = meta0["nyg1_ldc_lut_q13"]
+            .as_array()
+            .expect("nyg1_ldc_lut_q13 array")
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(got_lut, expected_lut);
+        assert_eq!(meta0["nyg1_estab"]["flags"].as_u64(), Some(5));
+        assert_eq!(meta0["nyg1_estab"]["in_w"].as_u64(), Some(6000));
+        assert_eq!(meta0["nyg1_estab"]["in_h"].as_u64(), Some(3368));
+        assert_eq!(meta0["nyg1_estab"]["out_w"].as_u64(), Some(5456));
+        assert_eq!(meta0["nyg1_estab"]["out_h"].as_u64(), Some(3064));
+
+        // Existing tags remain completely intact.
+        let lens0 = &tags0[&GroupId::Lens];
+        assert_eq!(lens0.get_t(TagId::FocalLength) as Option<&f32>, Some(&24.0));
+        assert_eq!(lens0.get_t(TagId::PixelFocalLength) as Option<&(f32, f32)>, Some(&(2241.0, 1680.75)));
+        assert_eq!(lens0.get_t(TagId::DistortionModel) as Option<&String>, Some(&"opencv_fisheye".to_string()));
+        assert!(tags0.contains_key(&GroupId::Gyroscope));
+        assert!(tags0.contains_key(&GroupId::Accelerometer));
+        assert!(tags0.contains_key(&GroupId::IBIS));
+        assert!(tags0.contains_key(&GroupId::LensOSS));
+
+        // Partial additive fields with absent original additional_data emit compact JSON cleanly.
+        let mut partial = sample_ny_messages().remove(0);
+        partial.header.as_mut().unwrap().camera.as_mut().unwrap().additional_data = None;
+        partial.frame.as_mut().unwrap().estab_flags = Some(1);
+        let proto = ny_main_into_proto(partial, &nykh);
+        let add_str = proto.header.unwrap().camera.unwrap().additional_data.unwrap();
+        let add_json: serde_json::Value = serde_json::from_str(&add_str).unwrap();
+        assert!(add_json.get("nyg1_ldc_lut_q13").is_none());
+        assert_eq!(add_json["nyg1_estab"], serde_json::json!({ "flags": 1 }));
+    }
+
+    #[test]
+    fn nyg1_absent_additive_fields_remain_backward_compatible() {
+        let nykh = NykhHeader {
+            version: 1,
+            flags: 0x000F,
+            imu_sample_rate_hz: 500,
+            reserved: 0,
+            clip_nonce: [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef],
+        };
+        let msgs = sample_ny_messages();
+        let orig_additional = msgs[0].header.as_ref().unwrap().camera.as_ref().unwrap().additional_data.clone();
+        let packets: Vec<Vec<u8>> = msgs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| encode_nyg1_envelope(&nykh, i as u32, m))
+            .collect();
+
+        let (_idx, decoded) = decode_nyg1_frame_packet(&packets[0], &nykh).unwrap();
+        let f0 = decoded.frame.as_ref().unwrap();
+        assert!(f0.lens[0].ldc_lut_q13.is_empty());
+        assert_eq!(f0.estab_flags, None);
+        assert_eq!(f0.estab_in_w, None);
+        assert_eq!(f0.estab_in_h, None);
+        assert_eq!(f0.estab_out_w, None);
+        assert_eq!(f0.estab_out_h, None);
+
+        // additional_data stays byte-identical when tags 9 and 48..=52 are absent.
+        let proto = ny_main_into_proto(decoded, &nykh);
+        assert_eq!(
+            proto.header.unwrap().camera.unwrap().additional_data,
+            orig_additional
+        );
+
+        let mp4 = build_test_mp4(
+            b"pana",
+            &[(b"meta", b"NiYienTelemetry\0", TestTrackKind::Nyg1(&nykh), packets)],
+            b"",
+        );
+        let size = mp4.len();
+        let mut cursor = Cursor::new(mp4);
+        let input = crate::Input::from_stream(&mut cursor, size, "legacy.MP4", |_| (), Arc::new(AtomicBool::new(false))).unwrap();
+        let tags0 = input.samples.as_ref().unwrap()[0].tag_map.as_ref().unwrap();
+        let meta0 = (tags0[&GroupId::Default].get_t(TagId::Metadata) as Option<&serde_json::Value>).unwrap();
+        assert_eq!(meta0["source"].as_str(), Some("CamCore nyg1 v1.0 VCL"));
+        assert!(meta0.get("nyg1_ldc_lut_q13").is_none());
+        assert!(meta0.get("nyg1_estab").is_none());
+    }
+
+    #[test]
     #[ignore = "requires NIYIEN_REAL_MP4_DIR pointing to real hardware nyg1 MP4 directory"]
     fn real_hardware_nyg1_mp4_full_diagnostic() {
         let dir = std::env::var("NIYIEN_REAL_MP4_DIR")
@@ -1434,6 +1820,8 @@ mod tests {
             let mut frame0_dims = (0u32, 0u32);
             let mut frame0_dur_us = 0.0_f64;
             let mut frame0_add_data = String::new();
+            let mut frame0_ldc_lut_q13: Vec<u32> = Vec::new();
+            let mut frame0_estab: Option<(Option<u32>, Option<u32>, Option<u32>, Option<u32>, Option<u32>)> = None;
             let mut raw_ny_ok = 0usize;
             let mut raw_ny_err = 0usize;
             let _ = util::get_track_samples(
@@ -1462,6 +1850,25 @@ mod tests {
                                         frame0_fps = (cl.record_frame_rate, cl.sensor_frame_rate, cl.file_frame_rate);
                                         frame0_dims = (cl.frame_width, cl.frame_height);
                                         frame0_dur_us = cl.duration_us;
+                                    }
+                                }
+                                if let Some(ref fr) = ny.frame {
+                                    if let Some(l) = fr.lens.iter().find(|l| !l.ldc_lut_q13.is_empty()) {
+                                        frame0_ldc_lut_q13 = l.ldc_lut_q13.clone();
+                                    }
+                                    if fr.estab_flags.is_some()
+                                        || fr.estab_in_w.is_some()
+                                        || fr.estab_in_h.is_some()
+                                        || fr.estab_out_w.is_some()
+                                        || fr.estab_out_h.is_some()
+                                    {
+                                        frame0_estab = Some((
+                                            fr.estab_flags,
+                                            fr.estab_in_w,
+                                            fr.estab_in_h,
+                                            fr.estab_out_w,
+                                            fr.estab_out_h,
+                                        ));
                                     }
                                 }
                             }
@@ -1613,6 +2020,12 @@ mod tests {
             println!("  accl_mps2_range:  x=[{:.3}, {:.3}] y=[{:.3}, {:.3}] z=[{:.3}, {:.3}]", a_min[0], a_max[0], a_min[1], a_max[1], a_min[2], a_max[2]);
             println!("  ibis: count={} shift_nm_x=[{}, {}] shift_nm_y=[{}, {}] roll_mdeg=[{}, {}]", total_ibis, ib_min[0], ib_max[0], ib_min[1], ib_max[1], ib_min[2], ib_max[2]);
             println!("  ois:  count={} shift_nm_x=[{}, {}] shift_nm_y=[{}, {}]", total_ois, oi_min[0], oi_max[0], oi_min[1], oi_max[1]);
+            if !frame0_ldc_lut_q13.is_empty() {
+                println!("  ldc_lut_q13 ({}): {:?}", frame0_ldc_lut_q13.len(), frame0_ldc_lut_q13);
+            }
+            if let Some((flags, in_w, in_h, out_w, out_h)) = frame0_estab {
+                println!("  estab: flags={:?} in={:?}x{:?} out={:?}x{:?}", flags, in_w, in_h, out_w, out_h);
+            }
         }
     }
 }
